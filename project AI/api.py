@@ -8,7 +8,7 @@ from pydantic import BaseModel                                                  
 from sqlalchemy import create_engine, Column, Integer, String, DateTime, extract    #thư mục lõi
 from sqlalchemy.orm import declarative_base, sessionmaker                           #hỗ trợ lõi
 
-#python -m uvicorn api:app --host 0.0.0.0 --port 8000                                   #mở sever
+#python -m uvicorn api:app --reload --port 8000                                   #mở sever
 
 # ================== CẤU HÌNH ==================
 APP_TOKEN = "FAMILY123"                                                             #token riêng của từng máy chủ update sau
@@ -71,18 +71,27 @@ def check_token(token: str):
 
 
 # ================== PARSE TIỀN ==================                                  #format tiền (hiện tại chỉ có vnd)
-def parse_vnd_amount(text: str):
-    t = text.lower().replace(",", ".").strip()
+import re
 
-    m = re.findall(r"(\d+(?:\.\d+)?)\s*(triệu|tr|nghìn|ngàn|k)\b", t)
+def parse_vnd_amount(text: str):
+    t = (text or "").lower().strip()
+    t = t.replace(",", ".")
+    t = t.replace("vnđ", "").replace("vnd", "").replace("đ", "").strip()
+
+    # BẮT SỐ + ĐƠN VỊ (ưu tiên cái cuối cùng trong câu)
+    m = re.findall(r"(\d+(?:\.\d+)?)\s*(tỷ|tỉ|ty|ti|triệu|tr|nghìn|ngàn|k)", t)
     if m:
         num_str, unit = m[-1]
         num = float(num_str)
+
+        if unit in ["tỷ", "tỉ", "ty", "ti"]:
+            return int(num * 1_000_000_000)
         if unit in ["triệu", "tr"]:
             return int(num * 1_000_000)
         if unit in ["nghìn", "ngàn", "k"]:
             return int(num * 1_000)
 
+    # Nếu không có đơn vị: lấy số cuối cùng >= 1000 làm VND
     m2 = re.findall(r"(\d+)", t)
     if m2:
         val = int(m2[-1])
@@ -91,16 +100,7 @@ def parse_vnd_amount(text: str):
 
     return None
 
-def find_rule(db, token: str, text_low: str):
-    rules = db.query(Rule).filter(Rule.token == token).all()
-    # ưu tiên keyword dài hơn (vd "tiền thưởng" > "thưởng")
-    rules = sorted(rules, key=lambda r: len(r.keyword), reverse=True)
-    for r in rules:
-        if r.keyword.lower() in text_low:
-            return r
-    return None
-
-# ================== CHAT UI ==================                                     #phần chat (tìm đại trên google)
+# ================== CHAT UI ==================                                     
 CHAT_HTML = r"""
 <!doctype html>
 <html lang="vi">
@@ -447,6 +447,7 @@ CHAT_HTML = r"""
           <button class="primary" onclick="getSummary()">📊 Xem báo cáo</button>
           <button onclick="showThisMonth()">🗓️ Tháng này</button>
           <button class="danger" onclick="doReset()">🧹 Reset</button>
+          <button class="danger" onclick="doResetRules()">🧠 Reset trí nhớ</button>
         </div>
 
         <div class="hint">
@@ -481,7 +482,28 @@ CHAT_HTML = r"""
 
   <div id="toast" class="toast"></div>
 
-<script>                              #nhớ chỗ này là script chạy
+<script>   
+async function doResetRules(){
+  const token = $("token").value.trim();
+  setStatus("Loading…");
+  try{
+    const res = await fetch("/reset_rules", {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({ token })
+    });
+    const data = await safeJson(res);
+    if(!res.ok){
+      addBubble("bot", "❌ " + (data.detail || JSON.stringify(data)), nowTime());
+    }else{
+      addBubble("bot", `🧠 Đã xoá ${data.deleted ?? 0} rule (trí nhớ)`, nowTime());
+    }
+  }catch(e){
+    addBubble("bot", "❌ Không gọi được /reset_rules", nowTime());
+  }finally{
+    setStatus("Ready");
+  }
+}                           
 async function confirmTx(pendingId, txType, remember=true){
   const token = $("token").value.trim();
   setStatus("Saving…");
@@ -671,26 +693,34 @@ async function send(){
     });
 
     const data = await safeJson(res);
+
     if(!res.ok){
-  addBubble("bot", "❌ " + (data.detail || JSON.stringify(data)), nowTime());
-}else{
-  if(data.need_confirm){
-    const pid = data.pending_id;
-    const html = `
-      <div><b>🤔 ${escapeHtml(data.question || "Thu hay Chi?")}</b></div>
-      <div class="muted" style="margin-top:6px">
-        ${escapeHtml(data.text)} • <b>${fmtVND(data.amount)}</b>
-      </div>
-      <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-        <button class="primary" onclick="confirmTx(${pid}, 'income')">✅ Thu</button>
-        <button onclick="confirmTx(${pid}, 'expense')">💸 Chi</button>
-        <button onclick="confirmTx(${pid}, 'income', false)">Thu (không nhớ)</button>
-        <button onclick="confirmTx(${pid}, 'expense', false)">Chi (không nhớ)</button>
-      </div>
-    `;
-    addCard("bot", html, nowTime());
-  } else {
-    addBubble("bot", data.message || "✅ OK", nowTime());
+      addBubble("bot", "❌ " + (data.detail || JSON.stringify(data)), nowTime());
+    } else {
+      if(data.need_confirm){
+        const pid = data.pending_id;
+        const html = `
+          <div><b>🤔 ${escapeHtml(data.question || "Thu hay Chi?")}</b></div>
+          <div class="muted" style="margin-top:6px">
+            ${escapeHtml(data.text)} • <b>${fmtVND(data.amount)}</b>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+            <button class="primary" onclick="confirmTx(${pid}, 'income')">✅ Thu</button>
+            <button onclick="confirmTx(${pid}, 'expense')">💸 Chi</button>
+            <button onclick="confirmTx(${pid}, 'income', false)">Thu (không nhớ)</button>
+            <button onclick="confirmTx(${pid}, 'expense', false)">Chi (không nhớ)</button>
+          </div>
+        `;
+        addCard("bot", html, nowTime());
+      } else {
+        addBubble("bot", data.message || "✅ OK", nowTime());
+      }
+    }
+
+  } catch(e){
+    addBubble("bot", "❌ Không gọi được /ai/add", nowTime());
+  } finally {
+    setStatus("Ready");
   }
 }
 
@@ -778,6 +808,13 @@ def home():
 
 
 # ================== AI ADD ==================
+def find_rule(db, token: str, text_low: str):
+    rules = db.query(Rule).filter(Rule.token == token).all()
+    rules = sorted(rules, key=lambda r: len(r.keyword), reverse=True)
+    for r in rules:
+        if r.keyword.lower() in text_low:
+            return r
+    return None
 @app.post("/ai/add")
 def ai_add(payload: dict = Body(...)):
     text = (payload.get("text") or "").strip()
@@ -998,6 +1035,15 @@ def get_transactions(
 
 
 # ================== RESET ==================
+@app.post("/reset_rules")
+def reset_rules(req: ResetIn):
+    check_token(req.token)
+    db = SessionLocal()
+    deleted = db.query(Rule).filter(Rule.token == req.token).delete()
+    db.commit()
+    db.close()
+    return {"deleted": deleted}
+
 @app.post("/reset")
 def reset_all(req: ResetIn):
     check_token(req.token)
